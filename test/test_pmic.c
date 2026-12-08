@@ -13,6 +13,9 @@
  *   5. capacity and counter writes are read back, and stop when REG B8H cannot be read.
  * (Point 3, batmon's start_time, is tested in the Onion tree: batmon is not part of this repo.)
  *
+ * And Amiga500's review of the app (2026-12-07): the counter sync threshold follows the charge limit,
+ * a poll with a failed 01H/78H read is not used, LEFT skips damaged levels, CURRENT text on the Mini.
+ *
  * Build and run: make -C test
  */
 
@@ -116,6 +119,8 @@ static void SDL_Delay(unsigned ms)
     delays++;
 }
 
+#include "../src/axp_logic.h"
+#include "../src/battery_estimate.h"
 #include PMIC_FNS
 
 /* ---- 1. Charge Limit ---- */
@@ -191,18 +196,88 @@ TEST(charge_voltage_write_fails_cleanly)
 
 TEST(sync_only_on_a_full_battery_that_is_not_charging)
 {
-    ASSERT_EQ(axp_sync_check(true, true, false, 4200), AXP_SYNC_OK);
-    ASSERT_EQ(axp_sync_check(true, true, false, AXP_SYNC_MIN_MV), AXP_SYNC_OK);
+    ASSERT_EQ(axp_sync_check(true, true, false, 4200, 2), AXP_SYNC_OK);
+    ASSERT_EQ(axp_sync_check(true, true, false, 4100, 2), AXP_SYNC_OK);
+    ASSERT_EQ(axp_sync_check(true, true, false, 4000, 0), AXP_SYNC_OK);
     /* no capacity saved yet: must save row 1 first instead of writing only E2H/E3H */
-    ASSERT_EQ(axp_sync_check(true, false, false, 4200), AXP_SYNC_NO_CAP);
+    ASSERT_EQ(axp_sync_check(true, false, false, 4200, 2), AXP_SYNC_NO_CAP);
     /* pressed by mistake at 40 %: about 3.7 V */
-    ASSERT_EQ(axp_sync_check(true, true, false, 3700), AXP_SYNC_NOT_FULL);
-    ASSERT_EQ(axp_sync_check(true, true, false, AXP_SYNC_MIN_MV - 1), AXP_SYNC_NOT_FULL);
+    ASSERT_EQ(axp_sync_check(true, true, false, 3700, 2), AXP_SYNC_NOT_FULL);
+    ASSERT_EQ(axp_sync_check(true, true, false, 3999, 0), AXP_SYNC_NOT_FULL);
     /* while charging the voltage reads high long before the battery is full
      * (measured: 4.18 V at 87 %, 4.23 V at 95 %) */
-    ASSERT_EQ(axp_sync_check(true, true, true, 4183), AXP_SYNC_CHARGING);
-    ASSERT_EQ(axp_sync_check(true, true, true, 4232), AXP_SYNC_CHARGING);
-    ASSERT_EQ(axp_sync_check(false, true, false, 4200), AXP_SYNC_NO_PMIC);
+    ASSERT_EQ(axp_sync_check(true, true, true, 4183, 2), AXP_SYNC_CHARGING);
+    ASSERT_EQ(axp_sync_check(true, true, true, 4232, 2), AXP_SYNC_CHARGING);
+    ASSERT_EQ(axp_sync_check(false, true, false, 4200, 2), AXP_SYNC_NO_PMIC);
+}
+
+TEST(sync_threshold_follows_the_charge_limit)
+{
+    /* 4.10 V limit (code 0): a full cell rests near 4.08 V */
+    ASSERT_EQ(axp_sync_check(true, true, false, 4050, 0), AXP_SYNC_OK);
+    ASSERT_EQ(axp_sync_check(true, true, false, 3990, 0), AXP_SYNC_NOT_FULL);
+    /* 4.20 V limit (code 2): 4.00-4.09 V is a cell at roughly 80-90 %, not a full one */
+    ASSERT_EQ(axp_sync_check(true, true, false, 4050, 2), AXP_SYNC_NOT_FULL);
+    ASSERT_EQ(axp_sync_check(true, true, false, 4099, 2), AXP_SYNC_NOT_FULL);
+    ASSERT_EQ(axp_sync_check(true, true, false, 4150, 2), AXP_SYNC_OK);
+    /* limit not read: the stricter threshold */
+    ASSERT_EQ(axp_sync_check(true, true, false, 4050, -1), AXP_SYNC_NOT_FULL);
+    ASSERT_EQ(axp_sync_check(true, true, false, 4150, -1), AXP_SYNC_OK);
+    /* a voltage read that failed (0 V) never passes */
+    ASSERT_EQ(axp_sync_check(true, true, false, 0, 2), AXP_SYNC_NOT_FULL);
+}
+
+TEST(poll_with_a_failed_status_or_voltage_read_is_not_usable)
+{
+    /* B8H, B9H, 78H (voltage) and 01H (charging) all read */
+    ASSERT_TRUE(axp_poll_usable(0xC0, 0x64, 0x0E10, 0x40));
+    /* 01H failed: it used to read as "not charging", and the counter sync,
+     * the capacity save and the battery test went on with the charger in */
+    ASSERT_FALSE(axp_poll_usable(0xC0, 0x64, 0x0E10, -1));
+    /* 78H failed: the voltage read 0 V (the test's 3.5 V abort skipped it) */
+    ASSERT_FALSE(axp_poll_usable(0xC0, 0x64, -1, 0x40));
+    ASSERT_FALSE(axp_poll_usable(-1, 0x64, 0x0E10, 0x40));
+    ASSERT_FALSE(axp_poll_usable(0xC0, -1, 0x0E10, 0x40));
+}
+
+/* ---- LEFT and CURRENT from the battery log ---- */
+
+TEST(left_estimate_with_damaged_levels_stays_in_bounds)
+{
+    /* a damaged log: negative levels used to index sum[] and cnt[] below 0 */
+    log_row rows[] = {
+        {80, 600, false}, {79, 600, false}, {78, 600, false},
+        {-3, 600, false}, {-5, 600, false},
+        {100, 0, true},
+        {70, 300, false},
+    };
+    int n = (int)(sizeof(rows) / sizeof(rows[0]));
+    int left = estimate_left_seconds(rows, n);
+    ASSERT_TRUE(left >= 0);
+    /* the good rows alone give the same estimate: the bad ones are skipped */
+    log_row good[] = {
+        {80, 600, false}, {79, 600, false}, {78, 600, false},
+        {100, 0, true},
+        {70, 300, false},
+    };
+    ASSERT_EQ(left, estimate_left_seconds(good, 5));
+}
+
+TEST(current_level_text)
+{
+    char t[10];
+    battery_level_text(73, t, sizeof(t));
+    ASSERT_STREQ(t, "73%");
+    battery_level_text(100, t, sizeof(t));
+    ASSERT_STREQ(t, "100%");
+    /* batmon logs 500 on the Mini while charging: not a percentage */
+    battery_level_text(500, t, sizeof(t));
+    ASSERT_STREQ(t, "Charging");
+    /* a damaged log: nothing past the 10-byte buffer, no made-up level */
+    battery_level_text(123456789, t, sizeof(t));
+    ASSERT_STREQ(t, "Charging");
+    battery_level_text(-1, t, sizeof(t));
+    ASSERT_STREQ(t, "-");
 }
 
 /* ---- 4. enabling capacity learning ---- */
@@ -500,6 +575,10 @@ int main(void)
     RUN_TEST(charge_voltage_write_changes_bits_6_5_only);
     RUN_TEST(charge_voltage_write_fails_cleanly);
     RUN_TEST(sync_only_on_a_full_battery_that_is_not_charging);
+    RUN_TEST(sync_threshold_follows_the_charge_limit);
+    RUN_TEST(poll_with_a_failed_status_or_voltage_read_is_not_usable);
+    RUN_TEST(left_estimate_with_damaged_levels_stays_in_bounds);
+    RUN_TEST(current_level_text);
     RUN_TEST(learning_keeps_a_capacity_it_cannot_read);
     RUN_TEST(learning_keeps_a_capacity_that_is_set);
     RUN_TEST(learning_seeds_a_capacity_only_on_a_factory_fresh_pmic);

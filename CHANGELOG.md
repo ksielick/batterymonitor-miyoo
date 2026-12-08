@@ -16,6 +16,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
+## [2.3.5] - not released yet
+
+Fixes from Amiga500's review of the app (RedOnion PR #332, his patches 0001-0008, 0012 and 0016, ported to this repo).
+
+### Fixed
+- **Set counter to 100% needs a voltage near the Charge Limit:** at least 100 mV under the limit in `REG 33H` (4.00 V with 4.10 V, 4.10 V with 4.20 V; 4.10 V when the limit cannot be read). The fixed 4.00 V let a cell at 80-85 % pass with the 4.20 V limit, so the gauge read high and the low battery warning came late.
+- **A PMIC poll whose charging state (`REG 01H`) or voltage (`REG 78H`) read failed is not used.** A failed `01H` read counted as "not charging", so the counter sync, the capacity save and the battery test could go on with the charger in; a failed `78H` read gave 0 V. Saving the capacity now stops with `I2C error: PMIC not read`.
+- **The battery log waits up to 1 s for batmon's lock** instead of failing at once with `SQLITE_BUSY` (an empty graph).
+- **LEFT skips negative levels** in a damaged log (they indexed the curve arrays below 0).
+- **CURRENT shows `Charging`** instead of `500%` on the Mini, and the text can no longer overflow its buffer.
+- **The battery test does not dim the screen when the brightness could not be read** (its end restored 0: black screen).
+- **No confirmation takes A while the PMIC is not available:** a failed poll, also the one on wake from standby, closes an open confirmation.
+- **The yellow hint on the PMIC page is drawn above the first row** instead of partly under it.
+
+---
+
 ## [2.3.4] - 2026-11-25
 
 ### Fixed

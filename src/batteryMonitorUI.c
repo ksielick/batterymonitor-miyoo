@@ -41,14 +41,8 @@ static bool axp_confirm_btest = false;
 static bool axp_confirm_cap = false; // saving a capacity while the battery is still charging
 static bool axp_confirm_sync = false; // setting the counter to 100 %
 // "Set counter to 100% (battery full now)" is only right on a full battery with a capacity saved:
-// charging has ended, and the voltage, read with the console's own load on it, is at least this
-// (a cell charged to 4.10 V rests near 4.08 V).
-#define AXP_SYNC_MIN_MV 4000
-#define AXP_SYNC_OK 0
-#define AXP_SYNC_NO_PMIC 1
-#define AXP_SYNC_NO_CAP 2
-#define AXP_SYNC_CHARGING 3
-#define AXP_SYNC_NOT_FULL 4
+// charging has ended, and the voltage is near the charge limit (axp_logic.h).
+#include "axp_logic.h"
 enum {
     AXP_MENU_CAPACITY = 0,
     AXP_MENU_VOFF,
@@ -100,15 +94,6 @@ typedef struct {
 static int voff_code_to_mv(int code)
 {
     return 2600 + code * 100;
-}
-
-// Charge target voltage of each code (AXP221 datasheet v1.2, section 10.2.27; measured on a Mini Plus: after
-// a charge with code 2 the resting battery read 4.20 V), and the rough share of a full charge the two offered codes stop at
-// (a Li-ion cell charged to 4.10 V holds about 90%).
-static int chgv_code_to_mv(int code)
-{
-    static const int mv[4] = {4100, 4220, 4200, 4240};
-    return mv[code & 3];
 }
 
 static const char *chgv_code_to_label(int code)
@@ -402,11 +387,7 @@ void reset_graph(void)
     session_mark_count = 0;
 }
 
-typedef struct {
-    int level;    // percent (500 or more while charging on the Mini)
-    int duration; // seconds awake at this level; batmon updates the newest row every 10 min
-    bool charging;
-} log_row;
+#include "battery_estimate.h"
 
 // The whole log of this device, oldest first (batmon keeps the newest FILO_MIN_SIZE rows).
 // Returns the row count; *out is malloc'ed (NULL when empty).
@@ -488,108 +469,6 @@ void compute_session_stats(const log_row *rows, int n)
     }
     if (longest > 0)
         secondsToHoursMinutes(longest, session_best);
-}
-
-// LEFT: seconds of play left in the current session, or -1 when it can't be told
-// (charging, no history). Backtested on a real log (2026-11-02): mean error ~4 min
-// when predicting the time down to 10 %, against 23-29 min for the old straight line
-// through the session.
-//
-// 1. The battery's discharge curve from the history: how long each 1 % lasted, per
-//    level. A row at level a followed by level b < a spreads its time over a..b+1. A
-//    drop of more than LEFT_MAX_STEP % at once is a gauge jump, not a drain, and is
-//    skipped. Each level averages its neighbours within LEFT_CURVE_WINDOW.
-// 2. The current session's load: its real time for the levels it went through against
-//    the curve's time for them. The factor is trusted in proportion to the percent
-//    drained so far, fully from LEFT_FULL_TRUST_PCT on.
-// 3. LEFT = the curve's time from the current level down to 0, times that factor, less
-//    the time already spent at the current level.
-int estimate_left_seconds(const log_row *rows, int n)
-{
-    if (n == 0 || rows[n - 1].charging)
-        return -1;
-
-    // the current session: the rows after the last charging entry
-    int s = n - 1;
-    while (s > 0 && !rows[s - 1].charging)
-        s--;
-
-    // 1. per-level seconds from the stretches on battery before this session (it is
-    //    measured against them in step 2); with no history, from this session itself
-    static double sum[101];
-    static int cnt[101];
-    double all_sum = 0;
-    int all_cnt = 0;
-    for (int limit = s; all_cnt == 0 && limit <= n; limit = (limit < n) ? n : n + 1) {
-        memset(sum, 0, sizeof(sum));
-        memset(cnt, 0, sizeof(cnt));
-        for (int i = 0; i + 1 < limit; i++) {
-            if (rows[i].charging || rows[i + 1].charging)
-                continue;
-            int a = rows[i].level, b = rows[i + 1].level;
-            if (a > 100 || b >= a || a - b > LEFT_MAX_STEP)
-                continue;
-            double per = (double)rows[i].duration / (a - b);
-            for (int L = b + 1; L <= a; L++) {
-                sum[L] += per;
-                cnt[L]++;
-            }
-        }
-        for (int L = 0; L <= 100; L++) {
-            all_sum += sum[L];
-            all_cnt += cnt[L];
-        }
-    }
-    if (all_cnt == 0)
-        return -1;
-    double curve[101];
-    for (int L = 0; L <= 100; L++) {
-        double ps = 0;
-        int pc = 0;
-        for (int k = L - LEFT_CURVE_WINDOW; k <= L + LEFT_CURVE_WINDOW; k++) {
-            if (k >= 0 && k <= 100) {
-                ps += sum[k];
-                pc += cnt[k];
-            }
-        }
-        curve[L] = pc ? ps / pc : all_sum / all_cnt;
-    }
-
-    int level = rows[n - 1].level;
-    if (level > 100)
-        level = 100;
-    if (level <= 0)
-        return 0;
-
-    // 2. the session's load against the curve, from its finished rows
-    int start = rows[s].level > 100 ? 100 : rows[s].level;
-    double factor = 1.0;
-    int drained = start - level;
-    if (drained > 0) {
-        double real = 0, expected = 0;
-        for (int i = s; i < n - 1; i++)
-            real += rows[i].duration;
-        for (int L = level + 1; L <= start; L++)
-            expected += curve[L];
-        if (real > 0 && expected > 0) {
-            double r = real / expected;
-            if (r < 0.33)
-                r = 0.33;
-            if (r > 3.0)
-                r = 3.0;
-            double w = drained >= LEFT_FULL_TRUST_PCT ? 1.0 : (double)drained / LEFT_FULL_TRUST_PCT;
-            factor = 1.0 + w * (r - 1.0);
-        }
-    }
-
-    // 3. down to 0 %, less the time already at this level (but not below the levels under it)
-    double below = 0;
-    for (int L = 1; L < level; L++)
-        below += curve[L];
-    double here = curve[level] * factor - rows[n - 1].duration;
-    if (here < 0)
-        here = 0;
-    return (int)(below * factor + here);
 }
 
 // Remove OnionOS low-battery shutdown flag (/tmp/.lowBat) when charging or battery level > 3%.
@@ -755,7 +634,7 @@ void compute_graph(void)
                     // caught the entry before it, as the newest one has duration 0 until
                     // batmon updates it, so CURRENT showed the previous level.
                     if (current_percentage[0] == '\0') {
-                        sprintf(current_percentage, "%d%%", bat_perc);
+                        battery_level_text(bat_perc, current_percentage, sizeof(current_percentage));
                     }
 
                     current_index = (graph_max_size - 1) - duration_to_pixel(total_duration);
@@ -1150,6 +1029,11 @@ static bool axp_poll_data(void)
 
     close(fd);
 
+    if (!axp_poll_usable(b8, b9, v12, st01)) {
+        axp_status.available = false;
+        return false;
+    }
+
     axp_status.voff_code = (r31 >= 0) ? (r31 & 0x07) : -1;
     axp_status.chgv_code = (r33 >= 0) ? ((r33 >> 5) & 0x03) : -1;
 
@@ -1263,20 +1147,6 @@ static int axp_set_capacity(int mah)
 static int axp_set_coulomb_counter(int mah)
 {
     return axp_write_mah16(REG_AXP_E2, mah, 4);
-}
-
-// Whether the counter may be set to 100 % now (AXP_SYNC_OK), or why not.
-static int axp_sync_check(bool available, bool cap_set, bool charging, int voltage_mv)
-{
-    if (!available)
-        return AXP_SYNC_NO_PMIC;
-    if (!cap_set)
-        return AXP_SYNC_NO_CAP;
-    if (charging)
-        return AXP_SYNC_CHARGING;
-    if (voltage_mv < AXP_SYNC_MIN_MV)
-        return AXP_SYNC_NOT_FULL;
-    return AXP_SYNC_OK;
 }
 
 // AXP223 datasheet v1.1 / AXP221 v1.2, REG 31H (wakeup control & Voff), default 03H:
@@ -1729,8 +1599,12 @@ static void bt_start(Uint32 now)
 
     bt.saved_brightness = display_getBrightnessRaw();
     bt_save_state(); // before anything changes
-    bt.brightness_changed = true;
-    display_setBrightnessRaw(BT_DIM_RAW);
+    // 0: the backlight's duty cycle could not be read. Dimmed anyway, the test's end then wrote 0
+    // back and left the screen black; the test runs at the brightness in use instead.
+    if (bt.saved_brightness > 0) {
+        bt.brightness_changed = true;
+        display_setBrightnessRaw(BT_DIM_RAW);
+    }
 
     bt_enter_stage(0, now);
 }
@@ -1983,7 +1857,7 @@ static void renderAxpMenu(void)
     drawKeyValueLine("Correction:", cal_stat_str, tbl_font, col_lbl, axp_status.cal_active ? col_cyan : col_sub, rx + 12, 92 + 4 * 34, card_w - 24);
 
     // Section 2: Settings & Actions (6 rows, 25 px pitch, fits above the footer at y=444)
-    renderText("BATTERY SETTINGS & ACTIONS", font_Arkhip, col_header, &(SDL_Rect){25, 270, 300, 18});
+    renderText("BATTERY SETTINGS & ACTIONS", font_Arkhip, col_header, &(SDL_Rect){25, 267, 300, 18});
     // What to do next, on the right of the section header
     const char *next_hint = NULL;
     if (!axp_status.cap_set)
@@ -1993,8 +1867,9 @@ static void renderAxpMenu(void)
                                                                                : "Charge to 100%, then save capacity";
     else if (cc_over)
         next_hint = axp_status.is_charging ? "Counter high: sync when charging ends" : "Counter high: sync at 100%";
+    // y 264: from 273 the hint's lower part (g, y) went under the first row, which starts at y 288
     if (next_hint)
-        renderTextAlignRight(next_hint, font_small ? font_small : font_Arkhip, col_warn, &(SDL_Rect){615, 273, 300, 16});
+        renderTextAlignRight(next_hint, font_small ? font_small : font_Arkhip, col_warn, &(SDL_Rect){615, 264, 300, 16});
 
     const int row_y0 = 288, row_pitch = 25, row_h = 23, txt_dy = 2;
     for (int i = 0; i < AXP_MENU_COUNT; i++) {
@@ -2647,7 +2522,11 @@ int main(int argc, char *argv[])
             sigcont_received = 0;
             if (bt.state == BT_RUNNING)
                 bt_abort("Interrupted by sleep");
-            axp_poll_data();
+            if (!axp_poll_data()) {
+                // "not available" now: no confirmation stays open to take A when it comes back
+                axp_confirm_calib = axp_confirm_btest = axp_confirm_cap = false;
+                axp_confirm_sync = false;
+            }
             reset_graph();
             compute_graph();
             read_battery_voltage();
@@ -2698,8 +2577,16 @@ int main(int argc, char *argv[])
         }
         else if (show_axp_menu && (Sint32)(now - axp_last_poll) >= 1000) {
             axp_last_poll = now;
+            bool was_available = axp_status.available;
             if (axp_poll_data())
                 changed = true;
+            else if (was_available) {
+                // The "not available" panel replaces the menu: a confirmation left open under it
+                // would still take A, and write, with nothing on the screen asking for it.
+                axp_confirm_calib = axp_confirm_btest = axp_confirm_cap = false;
+                axp_confirm_sync = false;
+                changed = true;
+            }
         }
         if (axp_feedback_until > 0 && (Sint32)(now - axp_feedback_until) >= 0) {
             axp_feedback_until = 0;
@@ -2722,6 +2609,12 @@ int main(int argc, char *argv[])
                 }
             }
             else if (show_axp_menu) {
+                // The "not available" panel hides every confirmation: whichever poll failed (the
+                // 1 s one, the one on wake), none of them takes A without a question on the screen.
+                if (!axp_status.available) {
+                    axp_confirm_calib = axp_confirm_btest = axp_confirm_cap = false;
+                    axp_confirm_sync = false;
+                }
                 if (axp_confirm_calib) {
                     if (keystate[SW_BTN_B] == PRESSED) {
                         axp_confirm_calib = false;
@@ -2784,7 +2677,7 @@ int main(int argc, char *argv[])
                         axp_confirm_sync = false;
                         // Checked again: the charger may have gone in while the dialog was open.
                         axp_poll_data();
-                        int sync = axp_sync_check(axp_status.available, axp_status.cap_set, axp_status.is_charging, axp_status.voltage_mv);
+                        int sync = axp_sync_check(axp_status.available, axp_status.cap_set, axp_status.is_charging, axp_status.voltage_mv, axp_status.chgv_code);
                         if (sync == AXP_SYNC_NO_CAP) {
                             snprintf(axp_feedback_msg, sizeof(axp_feedback_msg), "Save Battery Capacity first (first row, press A)");
                         }
@@ -2861,8 +2754,12 @@ int main(int argc, char *argv[])
                             }
                         }
                         else if (keystate[SW_BTN_A] == PRESSED) {
-                            axp_poll_data();
-                            if (axp_status.is_charging)
+                            if (!axp_poll_data()) {
+                                // the charging state is not known: nothing is written
+                                snprintf(axp_feedback_msg, sizeof(axp_feedback_msg), "I2C error: PMIC not read");
+                                axp_feedback_until = now + 3000;
+                            }
+                            else if (axp_status.is_charging)
                                 axp_confirm_cap = true; // ask first: the counter would start too high
                             else
                                 axp_save_capacity(now);
@@ -2934,7 +2831,7 @@ int main(int argc, char *argv[])
                             // sudden power-off. So: only with a capacity saved, the charge ended and
                             // a full voltage, and only after a confirmation.
                             axp_poll_data();
-                            int sync = axp_sync_check(axp_status.available, axp_status.cap_set, axp_status.is_charging, axp_status.voltage_mv);
+                            int sync = axp_sync_check(axp_status.available, axp_status.cap_set, axp_status.is_charging, axp_status.voltage_mv, axp_status.chgv_code);
                             if (sync == AXP_SYNC_NO_PMIC) {
                                 snprintf(axp_feedback_msg, sizeof(axp_feedback_msg), "I2C error: PMIC not read");
                                 axp_feedback_until = now + 3000;
