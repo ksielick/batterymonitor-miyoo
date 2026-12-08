@@ -16,9 +16,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
-## [2.3.5] - not released yet
+## [2.3.5] - 2026-12-08
 
 Fixes from Amiga500's review of the app (RedOnion PR #332, his patches 0001-0008, 0012 and 0016, ported to this repo).
+Checked on a Mini Plus: PMIC page hint position, Set counter refusal below the 4.20 V limit's threshold, graph page.
 
 ### Fixed
 - **Set counter to 100% needs a voltage near the Charge Limit:** at least 100 mV under the limit in `REG 33H` (4.00 V with 4.10 V, 4.10 V with 4.20 V; 4.10 V when the limit cannot be read). The fixed 4.00 V let a cell at 80-85 % pass with the 4.20 V limit, so the gauge read high and the low battery warning came late.
